@@ -849,9 +849,10 @@ EOF
 }
 
 # 拒绝非常规 HTTP 方法（TRACE/CONNECT/自定义方法等），常用于探测/扫描
+# 注意：必须放行 OPTIONS，否则浏览器的 CORS 预检请求会被直接 444，跨域调用 API 的前端会失败。
 deny_dangerous_methods_lines() {
     cat <<'EOF'
-    if ($request_method !~ ^(GET|HEAD|POST|PUT|DELETE|PATCH)$) { return 444; }
+    if ($request_method !~ ^(GET|HEAD|POST|PUT|DELETE|PATCH|OPTIONS)$) { return 444; }
 EOF
 }
 
@@ -930,14 +931,25 @@ ensure_server_tokens_off() {
 ensure_slow_attack_protection() {
     local ngxconf="${NGINX_CONF_DIR}/nginx.conf"
     [[ -f "$ngxconf" ]] || return 0
-    grep -qE '^\s*client_body_timeout\s' "$ngxconf" && return 0
+    # send_timeout 是「两次写操作之间」客户端无响应的容忍时间。10s 过于激进：
+    # 手机网络卡顿/切后台/暂停播放时，大文件下载与音频流会被 nginx 主动切断。
+    # 慢速攻击的主要防线是 client_header_timeout / client_body_timeout，
+    # 因此 send_timeout 使用 60s（nginx 默认值）。
+    if grep -qE '^\s*client_body_timeout\s' "$ngxconf"; then
+        # 迁移旧版脚本写入的 send_timeout 10s（仅精确匹配本脚本的旧默认值，不动用户手改的值）
+        if grep -qE '^\s*send_timeout\s+10s;' "$ngxconf"; then
+            sed -i -E 's/^(\s*send_timeout\s+)10s;/\160s;/' "$ngxconf"
+            info "已将 nginx.conf 中的 send_timeout 从 10s 调整为 60s，请执行 nginx reload 使其生效"
+        fi
+        return 0
+    fi
     if grep -qE '^\s*http\s*\{' "$ngxconf"; then
         sed -i '/^\s*http\s*{/a\
     client_body_timeout 10s;\
     client_header_timeout 10s;\
-    send_timeout 10s;\
+    send_timeout 60s;\
     client_max_body_size 50m;' "$ngxconf"
-        info "已在 nginx.conf 中添加慢速攻击防护参数（超时 10s + 请求体上限 50m）"
+        info "已在 nginx.conf 中添加慢速攻击防护参数（请求头/体超时 10s、send_timeout 60s、请求体上限 50m）"
         warn "client_max_body_size 默认 50m，若某站点需要更大上传（如 WordPress 媒体库），可在该站点配置里单独覆盖此指令"
     else
         warn "未能在 nginx.conf 中定位 http{} 块，请手动添加防慢速攻击参数"
