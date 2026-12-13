@@ -126,7 +126,7 @@ install_bbr() {
     local current_cc
     current_cc=$(sysctl net.ipv4.tcp_congestion_control 2>/dev/null | awk '{print $3}')
     printf "当前拥塞控制算法: %s\n" "${current_cc:-未知}"
-    printf "当前队列算法: %s\n" "$(sysctl net.core.default_qdisc 2>/dev/null | awk '{print $3}' || echo '未知')"
+    printf "当前队列算法: %s\n" "$(sysctl -n net.core.default_qdisc 2>/dev/null || echo '未知')"
 
     if [ "$current_cc" = "bbr" ]; then
         printf "${GREEN}BBR 已启用！${NC}\n"
@@ -134,7 +134,7 @@ install_bbr() {
         return
     fi
 
-    if ! printf '%s\n' "$kernel_ver" "4.9" | sort -V | head -1 | grep -q "4.9"; then
+    if [ "$(printf '%s\n' "$kernel_ver" "4.9" | sort -V | head -1)" != "4.9" ]; then
         printf "${RED}内核版本过低（当前 %s，需要 >= 4.9），不支持 BBR。${NC}\n" "$kernel_ver"
         read -p "按回车键返回..." dummy
         return
@@ -144,15 +144,38 @@ install_bbr() {
         return
     fi
 
-    sed -i '/net.core.default_qdisc/d' /etc/sysctl.conf
-    sed -i '/net.ipv4.tcp_congestion_control/d' /etc/sysctl.conf
-    echo "net.core.default_qdisc = fq" >> /etc/sysctl.conf
-    echo "net.ipv4.tcp_congestion_control = bbr" >> /etc/sysctl.conf
-    if sysctl -p &>/dev/null; then
+    local bbr_conf="/etc/sysctl.d/99-bbr.conf"
+
+    # 清理旧位置（/etc/sysctl.conf）中的残留配置，避免重复/冲突
+    if [ -f /etc/sysctl.conf ]; then
+        sed -i -e '/^[[:space:]]*net\.core\.default_qdisc/d' \
+               -e '/^[[:space:]]*net\.ipv4\.tcp_congestion_control/d' /etc/sysctl.conf
+    fi
+
+    # 写入 drop-in 文件：Debian 13 及其他发行版开机均会读取 /etc/sysctl.d/*.conf
+    mkdir -p /etc/sysctl.d
+    cat > "$bbr_conf" <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+
+    # 确保 bbr 模块已加载，并设置开机自动加载
+    modprobe tcp_bbr 2>/dev/null
+    if [ -d /etc/modules-load.d ]; then
+        echo "tcp_bbr" > /etc/modules-load.d/bbr.conf
+    fi
+
+    # 只应用自己的文件，不受其他配置文件中错误行的影响
+    sysctl -p "$bbr_conf" &>/dev/null
+    local new_cc
+    new_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+    if [ "$new_cc" = "bbr" ]; then
         printf "${GREEN}BBR 加速已激活！${NC}\n"
-        printf "新拥塞控制算法: %s\n" "$(sysctl net.ipv4.tcp_congestion_control | awk '{print $3}')"
+        printf "新拥塞控制算法: %s\n" "$new_cc"
+        printf "新队列算法: %s\n" "$(sysctl -n net.core.default_qdisc 2>/dev/null)"
+        printf "配置已持久化到: %s\n" "$bbr_conf"
     else
-        printf "${RED}sysctl 应用失败，请检查配置。${NC}\n"
+        printf "${RED}BBR 启用失败（当前算法: %s），请检查内核是否包含 tcp_bbr 模块。${NC}\n" "${new_cc:-未知}"
     fi
     read -p "按回车键继续..." dummy
 }
