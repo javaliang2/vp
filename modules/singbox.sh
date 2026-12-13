@@ -136,6 +136,21 @@ init_config() {
     mkdir -p /etc/sing-box "$LINK_DIR" "$CERT_DIR"
     if [[ ! -f "$CONFIG_FILE" || ! -s "$CONFIG_FILE" ]]; then
         echo '{"log":{"level":"info"},"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[]}}' > "$CONFIG_FILE"
+    elif jq -e '[.inbounds[]? | select((.tag // "") == "")] | length > 0' "$CONFIG_FILE" >/dev/null 2>&1; then
+        # 官方安装包自带的示例配置含一个无 tag 的 shadowsocks:8080 入站（显示为 Tag: null），
+        # 不是本脚本创建的，这里自动清除所有无 tag 入站，保留其余配置
+        cp "$CONFIG_FILE" "${CONFIG_FILE}.default.bak" 2>/dev/null
+        local _t; _t=$(mktemp)
+        if jq '.inbounds |= map(select((.tag // "") != ""))' "$CONFIG_FILE" > "$_t" && [[ -s "$_t" ]]; then
+            mv "$_t" "$CONFIG_FILE"
+        else
+            rm -f "$_t"
+        fi
+    fi
+    # 确保存在 direct 出站，避免清理后配置缺少出口
+    if ! jq -e '[.outbounds[]? | select(.tag=="direct")] | length > 0' "$CONFIG_FILE" >/dev/null 2>&1; then
+        local _t2; _t2=$(mktemp)
+        jq '.outbounds = ((.outbounds // []) + [{"type":"direct","tag":"direct"}])' "$CONFIG_FILE" > "$_t2" && [[ -s "$_t2" ]] && mv "$_t2" "$CONFIG_FILE" || rm -f "$_t2"
     fi
 }
 # [v2.8] Hysteria2 端口跳跃：服务端没有内置多端口监听，
@@ -679,7 +694,7 @@ EOF
     init_config
 
     [[ "$0" != "/usr/local/bin/ssb" ]] && cp "$0" /usr/local/bin/ssb && chmod +x /usr/local/bin/ssb
-    systemctl start sing-box
+    systemctl restart sing-box
 
     local VER; VER=$($SB_BIN version 2>/dev/null | awk '/version/{print $3}')
     echo -e "${GREEN}✔ 安装完成！版本: ${VER:-未知}   安装方式: ${method}${PLAIN}"
