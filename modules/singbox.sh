@@ -26,13 +26,15 @@ SB_BIN=$(command -v sing-box || echo "/usr/local/bin/sing-box")
 # ============================================================
 pause() {
     echo ""
-    read -p "操作完成，按回车键继续..."
+    read -r -p "操作完成，按回车键继续..."
 }
 
 # [F15] URL解码与查询串工具提升到全局，避免 parse_proxy_link 每次重定义
 _urldecode() {
     python3 -c "import sys,urllib.parse; print(urllib.parse.unquote(sys.stdin.read().strip()))" 2>/dev/null || cat
 }
+# SS 分享链接的 userinfo：SIP002 要求 base64url 且不带 = 填充
+_ss_userinfo() { printf '%s' "$1:$2" | base64 -w 0 | tr '+/' '-_' | tr -d '='; }
 # 用法: _qs_get <query_string> <key>
 _qs_get() {
     echo "$1" | tr '&' '\n' | grep -i "^${2}=" | head -1 | cut -d= -f2- | _urldecode
@@ -70,6 +72,7 @@ save_and_restart() {
 
     mv "$_TMP_JSON" "$CONFIG_FILE"
     _TMP_JSON=""
+    fix_perms
 
     if systemctl restart sing-box 2>&1; then
         sleep 0.5
@@ -132,6 +135,22 @@ find_certs() {
     done
 }
 
+# 官方 deb/rpm 包的 systemd 单元以 sing-box 用户运行；root 写出的 600 配置/证书它读不到，
+# 会导致启动失败。此函数按服务实际运行用户修正属组与权限（手动安装以 root 运行时不处理）
+fix_perms() {
+    local u g
+    u=$(systemctl show -p User --value sing-box 2>/dev/null)
+    [[ -z "$u" || "$u" == "root" ]] && return 0
+    g=$(id -gn "$u" 2>/dev/null) || return 0
+    if [[ -d /etc/sing-box ]]; then chgrp "$g" /etc/sing-box; chmod g+rx /etc/sing-box; fi
+    if [[ -f "$CONFIG_FILE" ]]; then chgrp "$g" "$CONFIG_FILE"; chmod 640 "$CONFIG_FILE"; fi
+    if [[ -d "$CERT_DIR" ]]; then
+        chgrp -R "$g" "$CERT_DIR"
+        find "$CERT_DIR" -type d -exec chmod 750 {} +
+        find "$CERT_DIR" -type f -exec chmod 640 {} +
+    fi
+}
+
 init_config() {
     mkdir -p /etc/sing-box "$LINK_DIR" "$CERT_DIR"
     if [[ ! -f "$CONFIG_FILE" || ! -s "$CONFIG_FILE" ]]; then
@@ -152,6 +171,7 @@ init_config() {
         local _t2; _t2=$(mktemp)
         jq '.outbounds = ((.outbounds // []) + [{"type":"direct","tag":"direct"}])' "$CONFIG_FILE" > "$_t2" && [[ -s "$_t2" ]] && mv "$_t2" "$CONFIG_FILE" || rm -f "$_t2"
     fi
+    fix_perms
 }
 # [v2.8] Hysteria2 端口跳跃：服务端没有内置多端口监听，
 # 用 nft(优先)/iptables 把 UDP 端口段 REDIRECT 到监听端口，并用 systemd 单元开机持久化
@@ -260,7 +280,7 @@ refresh_sub() {
                 local current_tag="${filename%.link}"
                 
                 # 去 config.json 里查询该 Tag 的节点是否存在
-                local tag_exists=$(jq -r ".inbounds[] | select(.tag==\"$current_tag\") | .tag" "$CONFIG_FILE" 2>/dev/null)
+                local tag_exists=$(jq -r --arg t "$current_tag" '.inbounds[] | select(.tag==$t) | .tag' "$CONFIG_FILE" 2>/dev/null)
                 
                 if [[ -z "$tag_exists" ]]; then
                     # 如果 json 里找不到这个 Tag，说明是已删除的“僵尸节点”，直接在硬盘上抹除它
@@ -279,11 +299,22 @@ refresh_sub() {
     fi
 }
 
+# 取公网 IP：走 HTTPS、限时 4 秒、校验格式；$1 = 4 | 6
+_fetch_ip() {
+    local fam="$1" u ip re='^[0-9.]+$'
+    [[ "$fam" == "6" ]] && re='^[0-9a-fA-F:]+$'
+    for u in https://icanhazip.com https://ifconfig.me; do
+        ip=$(curl -s"$fam" --max-time 4 "$u" 2>/dev/null | tr -d '[:space:]')
+        if [[ "$ip" =~ $re ]]; then echo "$ip"; return 0; fi
+    done
+    return 1
+}
+
 get_ip() {
-    local mode=${1:-"all"}
-    local ip4 ip6
-    ip4=$(curl -s4 --connect-timeout 3 icanhazip.com 2>/dev/null || curl -s4 --connect-timeout 3 ifconfig.me 2>/dev/null)
-    ip6=$(curl -s6 --connect-timeout 3 icanhazip.com 2>/dev/null || curl -s6 --connect-timeout 3 ifconfig.me 2>/dev/null)
+    local mode=${1:-"all"} ip4="" ip6=""
+    [[ "$mode" != "6" ]] && ip4=$(_fetch_ip 4)
+    # 只有明确要 IPv6，或 IPv4 取不到时才去查 IPv6，避免无 IPv6 环境白等超时
+    if [[ "$mode" == "6" || ( "$mode" == "all" && -z "$ip4" ) ]]; then ip6=$(_fetch_ip 6); fi
     case $mode in
         4) echo "$ip4" ;;
         6) [[ -n "$ip6" ]] && echo "[$ip6]" ;;
@@ -341,7 +372,7 @@ view_logs() {
         echo "4. 查看错误日志 (仅 error/warn)"
         echo "5. 导出日志到文件 (/root/singbox_$(date +%Y%m%d).log)"
         echo "0. 返回"
-        read -p "请选择: " log_choice
+        read -r -p "请选择: " log_choice
         case $log_choice in
             1) echo -e "\n${CYAN}--- 最近 50 条日志 ---${PLAIN}"
                journalctl -u sing-box -n 50 --no-pager; pause ;;
@@ -376,9 +407,9 @@ _get_sb_log_level() {
 set_journald_limit() {
     echo -e "${YELLOW}--- 设置 journald 日志大小限制 ---${PLAIN}"
     echo -e "当前 journal 磁盘占用: ${CYAN}$(_get_journal_disk_usage)${PLAIN}"
-    read -p "最大占用空间，如 200M / 500M (默认 200M): " max_use
+    read -r -p "最大占用空间，如 200M / 500M (默认 200M): " max_use
     max_use=${max_use:-200M}
-    read -p "最长保留天数 (默认 7): " retain_days
+    read -r -p "最长保留天数 (默认 7): " retain_days
     retain_days=${retain_days:-7}
 
     mkdir -p "$(dirname "$JOURNALD_DROPIN")"
@@ -407,7 +438,7 @@ set_sb_log_level() {
     echo "2. warn  (仅警告及以上，推荐用于减少日志量)"
     echo "3. error (仅错误及以上，最安静)"
     echo "0. 返回"
-    read -p "请选择: " lvl_choice
+    read -r -p "请选择: " lvl_choice
     local new_level=""
     case $lvl_choice in
         1) new_level="info" ;;
@@ -420,8 +451,11 @@ set_sb_log_level() {
     make_tmp
     jq --arg lvl "$new_level" '.log.level = $lvl' "$CONFIG_FILE" > "$_TMP_JSON"
     if jq -e . "$_TMP_JSON" >/dev/null 2>&1; then
-        save_and_restart
-        echo -e "${GREEN}✔ 日志级别已改为: $new_level (已重启 sing-box)${PLAIN}"
+        if save_and_restart; then
+            echo -e "${GREEN}✔ 日志级别已改为: $new_level (已重启 sing-box)${PLAIN}"
+        else
+            echo -e "${RED}✘ 日志级别修改未生效，请查看上方错误信息${PLAIN}"
+        fi
     else
         echo -e "${RED}✘ JSON 校验失败，未修改${PLAIN}"
     fi
@@ -438,7 +472,7 @@ clean_exported_logs() {
     echo -e "找到以下文件:"
     echo "$files"
     echo -e "总占用: ${CYAN}$(du -ch /root/singbox_*.log 2>/dev/null | tail -1 | cut -f1)${PLAIN}"
-    read -p "确定全部删除？(y/n): " confirm
+    read -r -p "确定全部删除？(y/n): " confirm
     if [[ "$confirm" =~ ^[yY]$ ]]; then
         rm -f /root/singbox_*.log
         echo -e "${GREEN}✔ 已清理${PLAIN}"
@@ -458,13 +492,13 @@ manage_logs() {
         echo "4. 清理已导出的日志文件 (/root/singbox_*.log)"
         echo "5. 立即清理超限日志 (journalctl --vacuum-size)"
         echo "0. 返回"
-        read -p "请选择: " choice
+        read -r -p "请选择: " choice
         case $choice in
             1) view_logs ;;
             2) set_journald_limit ;;
             3) set_sb_log_level ;;
             4) clean_exported_logs ;;
-            5) read -p "清理到多大 (如 100M，默认100M): " vsize
+            5) read -r -p "清理到多大 (如 100M，默认100M): " vsize
                vsize=${vsize:-100M}
                journalctl --vacuum-size="$vsize"
                pause ;;
@@ -480,8 +514,11 @@ manage_logs() {
 
 apply_cert() {
     echo -e "${YELLOW}--- ACME 域名证书申请 ---${PLAIN}"
-    read -p "请输入解析到本机的域名: " domain
+    read -r -p "请输入解析到本机的域名: " domain
     [[ -z "$domain" ]] && echo -e "${RED}✘ 域名不能为空${PLAIN}" && pause && return
+    if [[ ! "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+        echo -e "${RED}✘ 域名格式不合法${PLAIN}"; pause; return
+    fi
 
     echo -e "${CYAN}安装依赖...${PLAIN}"
     if   command -v apt  &>/dev/null; then apt update -qq && apt install -y socat cron curl uuid-runtime
@@ -490,77 +527,132 @@ apply_cert() {
     fi
 
     local ACME_BIN="$HOME/.acme.sh/acme.sh"
-    [[ ! -f "$ACME_BIN" ]] && curl https://get.acme.sh | sh -s email=admin@$domain
+    [[ ! -f "$ACME_BIN" ]] && curl -fsSL https://get.acme.sh | sh -s email="admin@$domain"
 
-    # [F12] 统一用 ss 检测 80 端口，备用 fuser，不依赖 lsof
+    # 80 端口被占用时：展示占用情况并征求同意，只临时停止常见 Web 服务/sing-box，
+    # 申请结束后自动恢复；不再强杀任意进程
+    local STOPPED=() svc
+    _acme_restore() { for svc in "${STOPPED[@]}"; do systemctl start "$svc" 2>/dev/null; done; }
     if ss -tulnp 2>/dev/null | grep -qP ":80(?:\s|$)"; then
-        echo -e "${YELLOW}80 端口被占用，尝试临时释放...${PLAIN}"
-        systemctl stop nginx apache2 sing-box 2>/dev/null
-        if command -v fuser &>/dev/null; then fuser -k 80/tcp 2>/dev/null
-        elif command -v lsof  &>/dev/null; then kill -9 $(lsof -ti:80) 2>/dev/null; fi
+        echo -e "${YELLOW}80 端口被占用：${PLAIN}"
+        ss -tulnp 2>/dev/null | grep -P ":80(?:\s|$)"
+        read -r -p "是否临时停止占用服务以完成申请 (结束后自动恢复)？(y/n): " ans
+        if [[ ! "$ans" =~ ^[yY]$ ]]; then echo -e "${YELLOW}已取消${PLAIN}"; pause; return; fi
+        for svc in nginx apache2 httpd caddy sing-box; do
+            if systemctl is-active --quiet "$svc" 2>/dev/null && systemctl stop "$svc" 2>/dev/null; then
+                STOPPED+=("$svc")
+            fi
+        done
+        if ss -tulnp 2>/dev/null | grep -qP ":80(?:\s|$)"; then
+            echo -e "${RED}✘ 80 端口仍被其它进程占用，请手动停止后重试：${PLAIN}"
+            ss -tulnp 2>/dev/null | grep -P ":80(?:\s|$)"
+            _acme_restore; pause; return
+        fi
     fi
 
     echo -e "${YELLOW}申请 Let's Encrypt 证书...${PLAIN}"
     "$ACME_BIN" --issue -d "$domain" --standalone --server letsencrypt --log
+    local rc=$?
 
-    if [[ $? -eq 0 ]]; then
+    if [[ $rc -eq 0 ]]; then
         local tdir="$CERT_DIR/$domain"; mkdir -p "$tdir"
+        # 续期后 acme.sh 会重写证书并把私钥设为 600，所以 reloadcmd 里要重新修正属组并重启 sing-box
+        local RELOAD="g=\$(id -gn \"\$(systemctl show -p User --value sing-box 2>/dev/null)\" 2>/dev/null || echo root); chgrp \"\$g\" '$tdir/server.key' '$tdir/server.crt'; chmod 640 '$tdir/server.key' '$tdir/server.crt'; systemctl restart sing-box"
         "$ACME_BIN" --install-cert -d "$domain" \
             --key-file  "$tdir/server.key" \
-            --fullchain-file "$tdir/server.crt"
+            --fullchain-file "$tdir/server.crt" \
+            --reloadcmd "$RELOAD"
+        fix_perms
         echo -e "${GREEN}✔ 证书安装成功！路径: ${BLUE}$tdir${PLAIN}"
+        echo -e "${CYAN}已配置自动续期，续期后会自动修正权限并重启 sing-box。${PLAIN}"
     else
         echo -e "${RED}✘ 申请失败，常见原因：${PLAIN}"
         echo "  1. DNS 未解析到本机  2. 80端口被云防火墙拦截  3. Let's Encrypt 频率限制"
     fi
-    systemctl start sing-box 2>/dev/null; pause
+    _acme_restore
+    pause
+}
+
+# 统一备份格式: bin/sing-box (仅手动安装) + etc/ (整个 /etc/sing-box)
+_make_backup() {
+    local out="$1" tmp rc
+    tmp=$(mktemp -d)
+    if [[ -f /usr/local/bin/sing-box ]]; then
+        mkdir -p "$tmp/bin" && cp /usr/local/bin/sing-box "$tmp/bin/sing-box"
+    fi
+    [[ -d /etc/sing-box ]] && cp -a /etc/sing-box "$tmp/etc"
+    tar -czf "$out" -C "$tmp" . >/dev/null 2>&1; rc=$?
+    rm -rf "$tmp"
+    return $rc
 }
 
 auto_backup() {
     mkdir -p "$BACKUP_DIR"
-    local TIME=$(date +%Y%m%d_%H%M%S) TMP_BAK
-    TMP_BAK=$(mktemp -d)
-    [[ -f /usr/local/bin/sing-box ]] && cp /usr/local/bin/sing-box "$TMP_BAK/"
-    [[ -d /etc/sing-box           ]] && cp -r /etc/sing-box/*       "$TMP_BAK/"
-    tar -czf "$BACKUP_DIR/auto_bak_before_update_$TIME.tar.gz" -C "$TMP_BAK" . >/dev/null 2>&1
-    rm -rf "$TMP_BAK"
-    echo -e "${YELLOW}[自动快照] 已备份: auto_bak_before_update_$TIME.tar.gz${PLAIN}"
+    local TIME; TIME=$(date +%Y%m%d_%H%M%S)
+    if _make_backup "$BACKUP_DIR/auto_bak_before_update_$TIME.tar.gz"; then
+        echo -e "${YELLOW}[自动快照] 已备份: auto_bak_before_update_$TIME.tar.gz${PLAIN}"
+    else
+        echo -e "${RED}[自动快照] 备份失败！${PLAIN}"
+    fi
 }
 
 backup_restore() {
     clear
     echo -e "${YELLOW}--- 备份与还原 ---${PLAIN}"
     echo "1. 立即备份 (内核 + 配置)  2. 还原备份  0. 返回"
-    read -p "选择: " br_choice
+    read -r -p "选择: " br_choice
     [[ "$br_choice" == "0" ]] && return
     mkdir -p "$BACKUP_DIR"
 
     if [[ "$br_choice" == "1" ]]; then
-        local TIME=$(date +%Y%m%d_%H%M%S) TMP_BAK
-        TMP_BAK=$(mktemp -d)
-        [[ -f /usr/local/bin/sing-box ]] && cp /usr/local/bin/sing-box "$TMP_BAK/"
-        [[ -d /etc/sing-box           ]] && cp -r /etc/sing-box        "$TMP_BAK/"
-        tar -czf "$BACKUP_DIR/singbox_full_$TIME.tar.gz" -C "$TMP_BAK" .
-        rm -rf "$TMP_BAK"
-        echo -e "${GREEN}✔ 备份完成: singbox_full_$TIME.tar.gz${PLAIN}"
+        local TIME; TIME=$(date +%Y%m%d_%H%M%S)
+        if _make_backup "$BACKUP_DIR/singbox_full_$TIME.tar.gz"; then
+            echo -e "${GREEN}✔ 备份完成: singbox_full_$TIME.tar.gz${PLAIN}"
+        else
+            echo -e "${RED}✘ 备份失败${PLAIN}"
+        fi
 
     elif [[ "$br_choice" == "2" ]]; then
-        local files=( $(ls "$BACKUP_DIR" 2>/dev/null | grep "\.tar\.gz") )
+        local files=() f
+        for f in "$BACKUP_DIR"/*.tar.gz; do [[ -e "$f" ]] && files+=("$(basename "$f")"); done
         if [[ ${#files[@]} -eq 0 ]]; then
             echo -e "${RED}没有找到备份文件${PLAIN}"
         else
-            ls "$BACKUP_DIR" | grep "\.tar\.gz" | cat -n
-            read -p "选择要还原的序号: " r_idx
+            printf '%s\n' "${files[@]}" | cat -n
+            read -r -p "选择要还原的序号: " r_idx
             if ! validate_index "$r_idx" "${#files[@]}"; then pause; return; fi
-            local R_FILE="${files[$((r_idx-1))]}" TMP_RST
+            local R_FILE="${files[$((r_idx-1))]}" TMP_RST SRC="" BIN_SRC=""
             TMP_RST=$(mktemp -d)
+            if ! tar -xzf "$BACKUP_DIR/$R_FILE" -C "$TMP_RST"; then
+                echo -e "${RED}✘ 解压失败，备份文件可能已损坏${PLAIN}"
+                rm -rf "$TMP_RST"; pause; return
+            fi
+            # 兼容三种格式: 新格式 etc/ ；旧"立即备份" sing-box/ 目录；旧"自动快照"平铺
+            if   [[ -d "$TMP_RST/etc" ]];            then SRC="$TMP_RST/etc"
+            elif [[ -d "$TMP_RST/sing-box" ]];       then SRC="$TMP_RST/sing-box"
+            elif [[ -f "$TMP_RST/config.json" ]];    then SRC="$TMP_RST"
+            fi
+            if   [[ -f "$TMP_RST/bin/sing-box" ]];   then BIN_SRC="$TMP_RST/bin/sing-box"
+            elif [[ -f "$TMP_RST/sing-box" ]];       then BIN_SRC="$TMP_RST/sing-box"
+            fi
+            if [[ -z "$SRC" && -z "$BIN_SRC" ]]; then
+                echo -e "${RED}✘ 备份中未找到可还原的内容，已放弃${PLAIN}"
+                rm -rf "$TMP_RST"; pause; return
+            fi
             systemctl stop sing-box
-            tar -xzf "$BACKUP_DIR/$R_FILE" -C "$TMP_RST"
-            [[ -f "$TMP_RST/sing-box"     ]] && cp    "$TMP_RST/sing-box"    /usr/local/bin/sing-box
-            [[ -d "$TMP_RST/sing-box"     ]] && cp -r "$TMP_RST/sing-box/"*  /etc/sing-box/
+            [[ -n "$BIN_SRC" ]] && cp "$BIN_SRC" /usr/local/bin/sing-box && chmod +x /usr/local/bin/sing-box
+            if [[ -n "$SRC" ]]; then
+                mkdir -p /etc/sing-box
+                cp -a "$SRC"/. /etc/sing-box/
+                [[ "$SRC" == "$TMP_RST" ]] && rm -f /etc/sing-box/sing-box   # 平铺格式里混有二进制
+            fi
             rm -rf "$TMP_RST"
-            systemctl restart sing-box
-            echo -e "${GREEN}✔ 还原 $R_FILE 完成${PLAIN}"
+            fix_perms
+            if systemctl restart sing-box && systemctl is-active --quiet sing-box; then
+                echo -e "${GREEN}✔ 还原 $R_FILE 完成${PLAIN}"
+            else
+                echo -e "${RED}✘ 已还原文件，但 sing-box 启动失败: journalctl -u sing-box -n 30${PLAIN}"
+            fi
         fi
     fi
     pause
@@ -717,7 +809,7 @@ add_node() {
     echo " 8. Trojan"
     echo " 9. AnyTLS"
     echo " 0. 返回"
-    read -p "请选择 [0-9]: " choice
+    read -r -p "请选择 [0-9]: " choice
     [[ "$choice" == "0" || -z "$choice" ]] && return
 
     local IP UUID LINK TAG
@@ -729,9 +821,9 @@ add_node() {
 
     case $choice in
         1) # VLESS + Reality
-            read -p "端口 (默认 443): " PORT; PORT=${PORT:-443}
+            read -r -p "端口 (默认 443): " PORT; PORT=${PORT:-443}
             if ! check_port "$PORT"; then pause; return; fi
-            read -p "目标 SNI (默认 music.apple.com): " SNI; SNI=${SNI:-"music.apple.com"}
+            read -r -p "目标 SNI (默认 music.apple.com): " SNI; SNI=${SNI:-"music.apple.com"}
             TAG="reality-${PORT}"
             local KEYS PRIVATE PUBLIC SID
             KEYS=$($SB_BIN generate reality-keypair)
@@ -758,9 +850,9 @@ add_node() {
                 7) p_type="http";     def_p=443  ;;
                 8) p_type="trojan";   def_p=443  ;;
             esac
-            read -p "端口 (默认 $def_p): " PORT; PORT=${PORT:-$def_p}
+            read -r -p "端口 (默认 $def_p): " PORT; PORT=${PORT:-$def_p}
             if ! check_port "$PORT"; then pause; return; fi
-            read -p "密码 (回车随机生成): " PASS; PASS=${PASS:-$(gen_pass)}
+            read -r -p "密码 (回车随机生成): " PASS; PASS=${PASS:-$(gen_pass)}
             TAG="${p_type}-${PORT}"
 
             echo -e "\n----------------------------------------"
@@ -772,9 +864,9 @@ add_node() {
             fi
             
             echo " 1. 自签名证书  2. 自动检测 ACME 证书 ($CERT_DIR)"
-            read -p "证书类型: " c_choice
+            read -r -p "证书类型: " c_choice
             if [[ "$c_choice" == "2" ]]; then
-                read -p "对应域名: " domain; find_certs "$domain"
+                read -r -p "对应域名: " domain; find_certs "$domain"
                 [[ -z "$CERT_PATH" ]] && echo -e "${RED}✘ 未找到证书${PLAIN}" && pause && return
                 SNI_NAME="$domain"; ALLOW_INS=0
             else
@@ -800,7 +892,7 @@ add_node() {
                     echo " 1. 不启用"
                     echo " 2. Salamander（推荐，兼容性最好，客户端普遍支持）"
                     echo " 3. Gecko（更强抗DPI，需 sing-box ≥ 1.14.0 且客户端同样支持）"
-                    read -p "选择 (默认 1 不启用): " obfs_choice
+                    read -r -p "选择 (默认 1 不启用): " obfs_choice
                     local OBFS_TYPE=""
                     case "$obfs_choice" in
                         2) OBFS_TYPE="salamander" ;;
@@ -821,7 +913,7 @@ add_node() {
                     # [v2.7] masquerade：认证失败的 HTTP/3 请求的表现（默认返回 404）
                     echo -e "\n${YELLOW}--- Hysteria2 伪装站点 masquerade（可选）---${PLAIN}"
                     echo "认证失败/被主动探测的 HTTP/3 请求将反代到该站点；留空则返回 404"
-                    read -p "反代目标 URL (如 https://www.bing.com，回车跳过): " MASQ_URL
+                    read -r -p "反代目标 URL (如 https://www.bing.com，回车跳过): " MASQ_URL
                     MASQ_URL=${MASQ_URL//[[:space:]]/}    # 去掉空格/回车
                     [[ -n "$MASQ_URL" && ! "$MASQ_URL" =~ ^https?:// ]] && MASQ_URL="https://$MASQ_URL"
                     local _masq_re='^https?://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+$'
@@ -842,7 +934,7 @@ add_node() {
                     echo -e "\n${YELLOW}--- Hysteria2 端口跳跃（可选）---${PLAIN}"
                     echo "客户端在端口段内定期切换 UDP 端口，缓解运营商 QoS/封端口；"
                     echo "服务端无内置多端口监听，由 nft/iptables 把该端口段转发到 $PORT。"
-                    read -p "端口段 (如 50000-60000，回车不启用): " HOP_RANGE
+                    read -r -p "端口段 (如 50000-60000，回车不启用): " HOP_RANGE
                     HOP_RANGE=${HOP_RANGE//[[:space:]]/}; HOP_RANGE=${HOP_RANGE//:/-}
                     if [[ -n "$HOP_RANGE" ]]; then
                         local _bad="" _ha _hb _clash
@@ -893,7 +985,7 @@ add_node() {
             ;;
 
         4) # Shadowsocks 2022
-            read -p "端口 (默认 8388): " PORT; PORT=${PORT:-8388}
+            read -r -p "端口 (默认 8388): " PORT; PORT=${PORT:-8388}
             if ! check_port "$PORT"; then pause; return; fi
             local PASS METHOD
             PASS=$(openssl rand -base64 16); METHOD="2022-blake3-aes-128-gcm"; TAG="ss-${PORT}"
@@ -902,18 +994,18 @@ add_node() {
                '.inbounds += [{"type":"shadowsocks","tag":$tag,"listen":"::","listen_port":($port|tonumber),
                  "method":$method,"password":$pass}]' \
                "$CONFIG_FILE" > "$_TMP_JSON"
-            LINK="ss://$(echo -n "$METHOD:$PASS" | base64 -w 0)@$IP:$PORT#$TAG"
+            LINK="ss://$(_ss_userinfo "$METHOD" "$PASS")@$IP:$PORT#$TAG"
             ;;
 
         5) # VLESS + WS + CF
-            read -p "域名: " domain; find_certs "$domain"
+            read -r -p "域名: " domain; find_certs "$domain"
             [[ -z "$CERT_PATH" ]] && echo -e "${RED}✘ 证书不存在${PLAIN}" && pause && return
-            read -p "端口 (默认 443): " PORT; PORT=${PORT:-443}
+            read -r -p "端口 (默认 443): " PORT; PORT=${PORT:-443}
             if ! check_port "$PORT"; then pause; return; fi
             
             # 安全修复：使用 openssl 生成真随机 6 位路径
             local rand_path="/$(openssl rand -hex 3)"
-            read -p "WS 路径 (默认 $rand_path): " WSPATH; WSPATH=${WSPATH:-"$rand_path"}
+            read -r -p "WS 路径 (默认 $rand_path): " WSPATH; WSPATH=${WSPATH:-"$rand_path"}
             
             TAG="vless-ws-${PORT}"
             make_tmp
@@ -930,9 +1022,9 @@ add_node() {
             ;;
 
         6) # Socks5
-            read -p "端口: " PORT
+            read -r -p "端口: " PORT
             if ! check_port "$PORT"; then pause; return; fi
-            read -p "用户名: " USER; read -p "密码: " PASS; TAG="socks-${PORT}"
+            read -r -p "用户名: " USER; read -r -p "密码: " PASS; TAG="socks-${PORT}"
             make_tmp
             jq --arg port "$PORT" --arg user "$USER" --arg pass "$PASS" --arg tag "$TAG" \
                '.inbounds += [{"type":"socks","tag":$tag,"listen":"::","listen_port":($port|tonumber),
@@ -942,9 +1034,9 @@ add_node() {
             ;;
             
         9) # AnyTLS
-            read -p "端口 (默认 443): " PORT; PORT=${PORT:-443}
+            read -r -p "端口 (默认 443): " PORT; PORT=${PORT:-443}
             if ! check_port "$PORT"; then pause; return; fi
-            read -p "密码 (回车随机生成): " PASS; PASS=${PASS:-$(gen_pass)}
+            read -r -p "密码 (回车随机生成): " PASS; PASS=${PASS:-$(gen_pass)}
             TAG="anytls-${PORT}"
 
             echo -e "\n----------------------------------------"
@@ -954,12 +1046,12 @@ add_node() {
             echo -e "${YELLOW}👉 强烈建议优先选择 [3. Reality] 或 [2. 自动检测 ACME 证书]${PLAIN}"
             
             echo " 1. 自签名证书  2. 自动检测 ACME 证书 ($CERT_DIR)  3. Reality（无需证书）"
-            read -p "证书类型: " c_choice
+            read -r -p "证书类型: " c_choice
             local AT_REALITY=0 AT_PBK="" AT_SID="" AT_TLS_JSON=""
             if [[ "$c_choice" == "3" ]]; then
                 # [v2.7] AnyTLS + Reality：复用 VLESS Reality 的密钥与握手配置，无需域名/证书
                 AT_REALITY=1
-                read -p "目标 SNI (默认 music.apple.com): " SNI_NAME; SNI_NAME=${SNI_NAME:-music.apple.com}
+                read -r -p "目标 SNI (默认 music.apple.com): " SNI_NAME; SNI_NAME=${SNI_NAME:-music.apple.com}
                 local AT_KEYS AT_PRIV
                 AT_KEYS=$($SB_BIN generate reality-keypair)
                 AT_PRIV=$(echo "$AT_KEYS" | awk -F': ' '/Private/{print $2}' | tr -d '[:space:]')
@@ -972,7 +1064,7 @@ add_node() {
                       "reality":{"enabled":true,"handshake":{"server":$sni,"server_port":443},
                         "private_key":$priv,"short_id":[$sid]}}')
             elif [[ "$c_choice" == "2" ]]; then
-                read -p "对应域名: " domain; find_certs "$domain"
+                read -r -p "对应域名: " domain; find_certs "$domain"
                 [[ -z "$CERT_PATH" ]] && echo -e "${RED}✘ 未找到证书${PLAIN}" && pause && return
                 SNI_NAME="$domain"; ALLOW_INS=0
             else
@@ -991,7 +1083,7 @@ add_node() {
             echo -e "\n${YELLOW}--- AnyTLS padding_scheme 流量填充方案（可选）---${PLAIN}"
             echo " 1. 使用内置默认方案（推荐，官方 anytls-go 默认值）"
             echo " 2. 自定义填充方案（逐行输入，回车空行结束）"
-            read -p "选择 (默认 1): " pad_choice
+            read -r -p "选择 (默认 1): " pad_choice
             local PADDING_JSON="null"
             if [[ "$pad_choice" == "2" ]]; then
                 echo -e "${CYAN}格式参考官方默认（每行一条，直接回车空行结束输入）：${PLAIN}"
@@ -1007,7 +1099,7 @@ add_node() {
                 echo -e "  ${YELLOW}(每行只能输入一条规则，需分别输入)${PLAIN}"
                 local pad_lines=() pad_line
                 while true; do
-                    read -p "  第$(( ${#pad_lines[@]} + 1 ))行 (留空结束): " pad_line
+                    read -r -p "  第$(( ${#pad_lines[@]} + 1 ))行 (留空结束): " pad_line
                     [[ -z "$pad_line" ]] && break
                     pad_lines+=("$pad_line")
                 done
@@ -1075,7 +1167,7 @@ manage_configs() {
     if [[ "$count" -eq 0 ]]; then echo "暂无入站节点"; pause; return; fi
 
     jq -r '.inbounds[] | "Tag: \(.tag) | Type: \(.type) | Port: \(.listen_port)"' "$CONFIG_FILE" | cat -n
-    read -p "请选择序号 (q返回): " idx
+    read -r -p "请选择序号 (q返回): " idx
     [[ "$idx" == "q" ]] && return
     if ! validate_index "$idx" "$count"; then pause; return; fi
 
@@ -1125,7 +1217,7 @@ manage_configs() {
                 local METHOD PASS
                 METHOD=$(echo "$CONF" | jq -r .method)
                 PASS=$(echo   "$CONF" | jq -r .password)
-                echo -e "${BLUE}ss://$(echo -n "$METHOD:$PASS" | base64 -w 0)@$IP:$PORT#$TAG${PLAIN}" ;;
+                echo -e "${BLUE}ss://$(_ss_userinfo "$METHOD" "$PASS")@$IP:$PORT#$TAG${PLAIN}" ;;
             anytls)
                 local PASS; PASS=$(echo "$CONF" | jq -r '.users[0].password // ""')
                 local INS;  INS=$(echo  "$CONF" | jq -r '.tls.insecure // false')
@@ -1163,7 +1255,7 @@ edit_node() {
     [[ "$count" -eq 0 ]] && echo "暂无入站节点" && pause && return
 
     jq -r '.inbounds[] | "Tag: \(.tag) | Type: \(.type) | Port: \(.listen_port)"' "$CONFIG_FILE" | cat -n
-    read -p "请选择序号 (q返回): " idx
+    read -r -p "请选择序号 (q返回): " idx
     [[ "$idx" == "q" || -z "$idx" ]] && return
     if ! validate_index "$idx" "$count"; then pause; return; fi
 
@@ -1178,45 +1270,47 @@ edit_node() {
     echo "3. 修改 SNI"
     echo "4. 删除此节点 (自动清理关联路由)"
     echo "0. 返回"
-    read -p "请选择操作: " op
+    read -r -p "请选择操作: " op
 
     case $op in
         1)
-            read -p "新端口: " NEW_PORT; [[ -z "$NEW_PORT" ]] && return
+            read -r -p "新端口: " NEW_PORT; [[ -z "$NEW_PORT" ]] && return
             if ! check_port "$NEW_PORT"; then pause; return; fi
             make_tmp
-            jq ".inbounds[$i].listen_port = ($NEW_PORT|tonumber)" "$CONFIG_FILE" > "$_TMP_JSON"
+            jq --argjson i "$i" --arg p "$NEW_PORT" '.inbounds[$i].listen_port = ($p|tonumber)' "$CONFIG_FILE" > "$_TMP_JSON"
             ;;
         2)
             # [F10] TUIC 同时有 uuid 和 password，分别处理
             if [[ "$TYPE" == "tuic" ]]; then
-                read -p "新 UUID (回车跳过): " NEW_UUID
-                read -p "新密码   (回车跳过): " NEW_PASS
+                read -r -p "新 UUID (回车跳过): " NEW_UUID
+                read -r -p "新密码   (回车跳过): " NEW_PASS
                 [[ -z "$NEW_UUID" && -z "$NEW_PASS" ]] && return
                 make_tmp
-                local JQ_F="."
-                [[ -n "$NEW_UUID" ]] && JQ_F="$JQ_F | .inbounds[$i].users[0].uuid     = \"$NEW_UUID\""
-                [[ -n "$NEW_PASS" ]] && JQ_F="$JQ_F | .inbounds[$i].users[0].password = \"$NEW_PASS\""
-                jq "$JQ_F" "$CONFIG_FILE" > "$_TMP_JSON"
+                jq --argjson i "$i" --arg u "$NEW_UUID" --arg p "$NEW_PASS" '
+                    (if $u != "" then .inbounds[$i].users[0].uuid     = $u else . end) |
+                    (if $p != "" then .inbounds[$i].users[0].password = $p else . end)' \
+                    "$CONFIG_FILE" > "$_TMP_JSON"
             else
-                local AUTH_FIELD=".users[0].uuid"
-                [[ "$TYPE" =~ ^(trojan|hysteria2|http)$ ]] && AUTH_FIELD=".users[0].password"
-                [[ "$TYPE" == "shadowsocks" ]]              && AUTH_FIELD=".password"
-                read -p "新凭证: " NEW_AUTH; [[ -z "$NEW_AUTH" ]] && return
+                local AUTH_PATH='["users",0,"uuid"]'
+                [[ "$TYPE" =~ ^(trojan|hysteria2|http)$ ]] && AUTH_PATH='["users",0,"password"]'
+                [[ "$TYPE" == "shadowsocks" ]]              && AUTH_PATH='["password"]'
+                read -r -p "新凭证: " NEW_AUTH; [[ -z "$NEW_AUTH" ]] && return
                 make_tmp
-                jq ".inbounds[$i]$AUTH_FIELD = \"$NEW_AUTH\"" "$CONFIG_FILE" > "$_TMP_JSON"
+                jq --argjson i "$i" --argjson ap "$AUTH_PATH" --arg v "$NEW_AUTH" \
+                    '.inbounds[$i] |= setpath($ap; $v)' "$CONFIG_FILE" > "$_TMP_JSON"
             fi
             ;;
         3)
-            read -p "新 SNI: " NEW_SNI; [[ -z "$NEW_SNI" ]] && return
+            read -r -p "新 SNI: " NEW_SNI; [[ -z "$NEW_SNI" ]] && return
             make_tmp
-            jq ".inbounds[$i].tls.server_name = \"$NEW_SNI\" |
+            jq --argjson i "$i" --arg s "$NEW_SNI" '
+                .inbounds[$i].tls.server_name = $s |
                 if .inbounds[$i].tls.reality then
-                    .inbounds[$i].tls.reality.handshake.server = \"$NEW_SNI\"
-                else . end" "$CONFIG_FILE" > "$_TMP_JSON"
+                    .inbounds[$i].tls.reality.handshake.server = $s
+                else . end' "$CONFIG_FILE" > "$_TMP_JSON"
             ;;
         4)
-            read -p "确定删除 $TAG 及关联路由？(y/n): " confirm
+            read -r -p "确定删除 $TAG 及关联路由？(y/n): " confirm
             [[ "$confirm" != "y" ]] && return
             make_tmp
             jq --arg tag "$TAG" '
@@ -1293,7 +1387,7 @@ edit_node() {
                     local METHOD PASS
                     METHOD=$(echo "$CONF" | jq -r .method)
                     PASS=$(echo   "$CONF" | jq -r .password)
-                    NEW_LINK="ss://$(echo -n "$METHOD:$PASS" | base64 -w 0)@$IP:$PORT#$TAG" ;;
+                    NEW_LINK="ss://$(_ss_userinfo "$METHOD" "$PASS")@$IP:$PORT#$TAG" ;;
             esac
             if [[ -n "$NEW_LINK" ]]; then
                 echo "$NEW_LINK" > "$LINK_DIR/${TAG}.link"
@@ -1639,7 +1733,7 @@ manage_routing() {
         echo "------------------------------------------------"
         echo " 0. 返回主菜单"
         echo "------------------------------------------------"
-        read -p "请选择: " rt_choice
+        read -r -p "请选择: " rt_choice
 
         case $rt_choice in
             1) # 添加分流规则
@@ -1647,7 +1741,7 @@ manage_routing() {
                 local in_count; in_count=$(jq '.inbounds | length' "$CONFIG_FILE")
                 [[ "$in_count" -eq 0 ]] && echo -e "${RED}无入站配置${PLAIN}" && pause && continue
                 jq -r '.inbounds | keys[] as $i | "\($i+1)) Tag: \(.[$i].tag) [\(.[$i].type)]"' "$CONFIG_FILE"
-                read -p "序号 (逗号隔开, 回车=全部): " in_idxs
+                read -r -p "序号 (逗号隔开, 回车=全部): " in_idxs
 
                 if [[ -z "$in_idxs" ]]; then
                     IN_TAGS="null"
@@ -1664,28 +1758,28 @@ manage_routing() {
 
                 echo -e "\n${CYAN}2. 匹配目标:${PLAIN}"
                 echo "1) 全部流量 | 2) 域名 | 3) GeoSite | 4) IP/CIDR"
-                read -p "选择 [1-4]: " target_type
+                read -r -p "选择 [1-4]: " target_type
                 local RULE_PART="{}" RS_JSON="[]"
                 case $target_type in
-                    2) read -p "域名: " val; RULE_PART=$(echo "$val" | tr ',' '\n' | jq -R . | jq -s '{"domain":.}' -c) ;;
+                    2) read -r -p "域名: " val; RULE_PART=$(echo "$val" | tr ',' '\n' | jq -R . | jq -s '{"domain":.}' -c) ;;
                     3) # [v2.5] geosite 字段已在 sing-box 1.12.0 移除，改用 SagerNet/sing-geosite 的远程规则集
-                       read -p "GeoSite 名称 (如 netflix,openai，逗号隔开): " val
+                       read -r -p "GeoSite 名称 (如 netflix,openai，逗号隔开): " val
                        val=$(echo "$val" | tr -d ' ')
                        if [[ -z "$val" || ! "$val" =~ ^[A-Za-z0-9@!,_-]+$ ]]; then
                            echo -e "${RED}✘ 名称无效${PLAIN}"; pause; continue; fi
                        RS_JSON=$(echo "$val" | tr ',' '\n' | awk NF | jq -R '{"type":"remote","tag":("geosite-"+.),"format":"binary","url":("https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-"+.+".srs")}' | jq -s -c .)
                        RULE_PART=$(echo "$RS_JSON" | jq -c '{"rule_set":[.[].tag]}') ;;
-                    4) read -p "IP/CIDR: " val; RULE_PART=$(echo "$val" | tr ',' '\n' | jq -R . | jq -s '{"ip_cidr":.}' -c) ;;
+                    4) read -r -p "IP/CIDR: " val; RULE_PART=$(echo "$val" | tr ',' '\n' | jq -R . | jq -s '{"ip_cidr":.}' -c) ;;
                 esac
 
                 echo -e "\n${CYAN}3. 目标出站:${PLAIN}"
                 echo "1) 粘贴链接 | 2) 手动输入 | 3) 自动优选 | 4) 轮询分流"
-                read -p "选择 [1-4]: " out_mode
+                read -r -p "选择 [1-4]: " out_mode
                 OUT_TAG="route-out-$(date +%s)"; OUT_JSON=""
 
                 if [[ "$out_mode" == "1" ]]; then
                     # [F08] 全协议解析
-                    read -p "链接: " RAW_LINK
+                    read -r -p "链接: " RAW_LINK
                     parse_proxy_link "$RAW_LINK"
                     if [[ -z "$R_ADDR" ]]; then
                         echo -e "${RED}✘ 链接解析失败${PLAIN}"; pause; continue; fi
@@ -1695,13 +1789,13 @@ manage_routing() {
 
                 elif [[ "$out_mode" == "2" ]]; then
                     echo "1) SS  2) Socks5  3) HTTP/HTTPS"
-                    read -p "协议: " h_type
-                    read -p "地址: " R_ADDR; read -p "端口: " R_PORT
+                    read -r -p "协议: " h_type
+                    read -r -p "地址: " R_ADDR; read -r -p "端口: " R_PORT
                     case $h_type in
-                        1) read -p "加密: " R_METHOD; read -p "密码: " R_PASS; hop_type=1 ;;
-                        2) read -p "用户: " R_USER; read -p "密码: " R_PASS; hop_type=2 ;;
-                        3) read -p "用户: " R_USER; read -p "密码: " R_PASS
-                           read -p "跳过证书验证? [y/N]: " _skip
+                        1) read -r -p "加密: " R_METHOD; read -r -p "密码: " R_PASS; hop_type=1 ;;
+                        2) read -r -p "用户: " R_USER; read -r -p "密码: " R_PASS; hop_type=2 ;;
+                        3) read -r -p "用户: " R_USER; read -r -p "密码: " R_PASS
+                           read -r -p "跳过证书验证? [y/N]: " _skip
                            [[ "$_skip" =~ ^[yY]$ ]] && R_TLS_INSECURE="1" || R_TLS_INSECURE="0"
                            hop_type=3 ;;
                         *) echo -e "${RED}无效协议${PLAIN}"; continue ;;
@@ -1714,7 +1808,7 @@ manage_routing() {
                     ob_count=$(jq '[.outbounds[] | select(.type!="direct" and .type!="dns" and .type!="block")] | length' "$CONFIG_FILE")
                     jq -r '[.outbounds[] | select(.type!="direct" and .type!="dns" and .type!="block")] |
                         keys[] as $i | "\($i+1)) [\(.[$i].type)] \(.[$i].tag)"' "$CONFIG_FILE"
-                    read -p "序号 (逗号隔开): " m_idxs
+                    read -r -p "序号 (逗号隔开): " m_idxs
                     [[ -z "$m_idxs" ]] && continue
                     local MEMBER_TAGS
                     MEMBER_TAGS=$(echo "$m_idxs" | tr ',' '\n' | while read -r i; do
@@ -1744,7 +1838,7 @@ manage_routing() {
                     | . as $c | (if ($rs|length)>0 then .route.rule_set = (($c.route.rule_set // []) + [$rs[] | select(.tag as $t | (($c.route.rule_set // []) | map(.tag) | index($t)) == null)]) else . end)' \
                    "$CONFIG_FILE" > "$_TMP_JSON"
                 save_and_restart && echo -e "${GREEN}✔ 分流规则添加成功！${PLAIN}" \
-                                 || echo -e "${RED}✖ 语法检查失败！${PLAIN}"
+                                 || echo -e "${RED}✖ 规则添加失败（详见上方错误信息）！${PLAIN}"
                 pause ;;
 
             2) # 查看规则
@@ -1756,7 +1850,7 @@ manage_routing() {
             3) # 删除规则 — [F16] 用 map+index 替代 del($idxs[])，兼容性更好
                 echo -e "\n${YELLOW}删除分流规则序号 (all=全部):${PLAIN}"
                 jq -r '.route.rules | keys[] as $i | "\($i+1)) \(.[$i].outbound)"' "$CONFIG_FILE"
-                read -p "> " d_choice
+                read -r -p "> " d_choice
 
                 local T1; T1=$(make_safe_tmp)
                 local T2; T2=$(make_safe_tmp)
@@ -1801,7 +1895,7 @@ manage_routing() {
                 [[ "$in_count" -eq 0 ]] && echo -e "${RED}无入站配置${PLAIN}" && pause && continue
                 jq -r '.inbounds | keys[] as $i |
                     "  \($i+1)) \(.[$i].tag)  [\(.[$i].type):\(.[$i].listen_port)]"' "$CONFIG_FILE"
-                read -p "序号: " idx; [[ -z "$idx" ]] && continue
+                read -r -p "序号: " idx; [[ -z "$idx" ]] && continue
                 if ! validate_index "$idx" "$in_count"; then pause; continue; fi
                 LOCAL_TAG=$(jq -r ".inbounds[$((idx-1))].tag" "$CONFIG_FILE")
                 echo -e "  ✔ 入站: ${GREEN}$LOCAL_TAG${PLAIN}\n"
@@ -1833,18 +1927,18 @@ manage_routing() {
                 _list_base_outbounds
 
                 echo -e "\n  落地模式: A) 单节点  B) 自动优选  C) 轮询"
-                read -p "  [A/B/C]: " land_mode; land_mode=${land_mode^^}
+                read -r -p "  [A/B/C]: " land_mode; land_mode=${land_mode^^}
 
                 local LAND_FINAL_TAG="" LAND_NEW_JSON="" member_tags_arr=()
 
                 case "$land_mode" in
                     A)
-                        read -p "  序号: " l_idx
+                        read -r -p "  序号: " l_idx
                         if ! validate_index "$l_idx" "$base_out_count"; then pause; continue; fi
                         LAND_FINAL_TAG=$(_get_base_ob_tag "$l_idx")
                         echo -e "  ✔ 落地: ${GREEN}$LAND_FINAL_TAG${PLAIN}" ;;
                     B|C)
-                        read -p "  序号 (逗号隔开，≥2个): " m_idxs; [[ -z "$m_idxs" ]] && continue
+                        read -r -p "  序号 (逗号隔开，≥2个): " m_idxs; [[ -z "$m_idxs" ]] && continue
                         local bad=0
                         while IFS= read -r mi; do
                             mi=$(echo "$mi" | tr -d ' ')
@@ -1858,9 +1952,9 @@ manage_routing() {
                         MEMBER_JSON=$(printf '%s\n' "${member_tags_arr[@]}" | jq -R . | jq -s .)
                         LAND_FINAL_TAG="land-$(date +%s)"
                         if [[ "$land_mode" == "B" ]]; then
-                            read -p "  测速 URL (回车默认): " test_url; test_url=${test_url:-"https://www.gstatic.com/generate_204"}
-                            read -p "  间隔 (回车=3m): " test_iv; test_iv=${test_iv:-"3m0s"}
-                            read -p "  容差 ms (回车=50): " tol; tol=${tol:-50}
+                            read -r -p "  测速 URL (回车默认): " test_url; test_url=${test_url:-"https://www.gstatic.com/generate_204"}
+                            read -r -p "  间隔 (回车=3m): " test_iv; test_iv=${test_iv:-"3m0s"}
+                            read -r -p "  容差 ms (回车=50): " tol; tol=${tol:-50}
                             [[ ! "$tol" =~ ^[0-9]+$ ]] && tol=50
                             LAND_NEW_JSON=$(jq -n \
                                 --arg t "$LAND_FINAL_TAG" --argjson m "$MEMBER_JSON" \
@@ -1886,14 +1980,14 @@ manage_routing() {
                     local hop_num=$(( ${#hop_tags[@]} + 1 ))
                     echo -e "  ${YELLOW}── 跳板 #$hop_num (detour → $next_tag) ──${PLAIN}"
                     echo "  1) 粘贴链接  2) 已有出站  3) 手动输入  0) 完成"
-                    read -p "  选择: " hop_src
+                    read -r -p "  选择: " hop_src
                     [[ "$hop_src" == "0" ]] && break
 
                     local CUR_HOP_TAG="" CUR_HOP_JSON=""
 
                     case "$hop_src" in
                         1)
-                            read -p "  链接: " RAW_LINK
+                            read -r -p "  链接: " RAW_LINK
                             parse_proxy_link "$RAW_LINK"
                             [[ -z "$R_ADDR" ]] && echo -e "${RED}  解析失败${PLAIN}" && continue
                             local ns; ns=$(echo "$R_NAME" | tr ' ' '_' | tr -dc 'a-zA-Z0-9._-')
@@ -1907,7 +2001,7 @@ manage_routing() {
                             ao_count=$(jq '[.outbounds[] | select(.type!="direct" and .type!="dns" and .type!="block")] | length' "$CONFIG_FILE")
                             jq -r '[.outbounds[] | select(.type!="direct" and .type!="dns" and .type!="block")] |
                                 keys[] as $i | "  \($i+1)) [\(.[$i].type)] \(.[$i].tag)  detour=\(.[$i].detour // "无")"' "$CONFIG_FILE"
-                            read -p "  序号: " h_idx
+                            read -r -p "  序号: " h_idx
                             if ! validate_index "$h_idx" "$ao_count"; then continue; fi
                             CUR_HOP_TAG=$(jq -r "[.outbounds[] | select(.type!=\"direct\" and .type!=\"dns\" and .type!=\"block\")] | .[$(($h_idx-1))].tag" "$CONFIG_FILE")
                             CUR_HOP_JSON=""   # 已有节点，写入阶段直接 patch detour
@@ -1915,15 +2009,15 @@ manage_routing() {
                         3)
                             # [F11][F17] 用局部变量名避免遮蔽全局 hop_type；手动输入前清除污染
                             echo "  1) SS  2) Socks5  3) HTTPS"
-                            read -p "  协议: " _proto
+                            read -r -p "  协议: " _proto
                             R_ADDR=""; R_PORT=""; R_USER=""; R_PASS=""; R_METHOD=""; R_TLS_INSECURE="0"
-                            read -p "  地址: " R_ADDR; read -p "  端口: " R_PORT
+                            read -r -p "  地址: " R_ADDR; read -r -p "  端口: " R_PORT
                             CUR_HOP_TAG="hop${hop_num}-$(date +%s)"
                             case "$_proto" in
-                                1) read -p "  加密: " R_METHOD; read -p "  密码: " R_PASS; hop_type=1 ;;
-                                2) read -p "  用户: " R_USER;   read -p "  密码: " R_PASS; hop_type=2 ;;
-                                3) read -p "  用户: " R_USER;   read -p "  密码: " R_PASS
-                                   read -p "  跳过证书验证? [y/N]: " _sk
+                                1) read -r -p "  加密: " R_METHOD; read -r -p "  密码: " R_PASS; hop_type=1 ;;
+                                2) read -r -p "  用户: " R_USER;   read -r -p "  密码: " R_PASS; hop_type=2 ;;
+                                3) read -r -p "  用户: " R_USER;   read -r -p "  密码: " R_PASS
+                                   read -r -p "  跳过证书验证? [y/N]: " _sk
                                    [[ "$_sk" =~ ^[yY]$ ]] && R_TLS_INSECURE="1" || R_TLS_INSECURE="0"
                                    hop_type=3 ;;
                                 *) echo -e "${RED}无效协议${PLAIN}"; continue ;;
@@ -2034,7 +2128,7 @@ manage_routing() {
                 local in_tags; in_tags=$(jq -r '.route.rules[] | select(.inbound!=null) | .inbound |
                     if type=="array" then .[0] else . end' "$CONFIG_FILE")
                 echo "$in_tags" | cat -n
-                read -p "序号: " del_idx
+                read -r -p "序号: " del_idx
                 local DEL_IN_TAG; DEL_IN_TAG=$(echo "$in_tags" | sed -n "${del_idx}p")
                 if [[ -n "$DEL_IN_TAG" ]]; then
                     local T_RST; T_RST=$(make_safe_tmp)
@@ -2081,11 +2175,11 @@ add_outbound() {
         echo "3. 订阅导入 (URL 或本地文件，批量解析)"
         echo "0. 返回主菜单"
         echo "---"
-        read -p "选择 [0-3]: " node_type
+        read -r -p "选择 [0-3]: " node_type
         [[ "$node_type" == "0" ]] && break
 
         if [[ "$node_type" == "1" ]]; then
-            read -p "节点链接: " RAW_LINK
+            read -r -p "节点链接: " RAW_LINK
             parse_proxy_link "$RAW_LINK"
             if [[ -z "$R_ADDR" ]]; then echo -e "${RED}✘ 解析失败${PLAIN}"; pause; continue; fi
             local name_safe; name_safe=$(echo "$R_NAME" | tr ' ' '_' | tr -dc 'a-zA-Z0-9._-')
@@ -2096,15 +2190,15 @@ add_outbound() {
 
         elif [[ "$node_type" == "2" ]]; then
             echo "1) SS  2) Socks5  3) HTTPS"
-            read -p "协议: " proto_choice
-            read -p "地址: " R_ADDR; read -p "端口: " R_PORT
+            read -r -p "协议: " proto_choice
+            read -r -p "地址: " R_ADDR; read -r -p "端口: " R_PORT
             R_USER=""; R_PASS=""; R_METHOD=""; R_TLS_INSECURE="0"
             local OUT_TAG="hop-$(date +%s)" OUT_JSON
             case $proto_choice in
-                1) read -p "加密: " R_METHOD; read -p "密码: " R_PASS; hop_type=1 ;;
-                2) read -p "用户 (可选): " R_USER; read -p "密码 (可选): " R_PASS; hop_type=2 ;;
-                3) read -p "用户 (可选): " R_USER; read -p "密码 (可选): " R_PASS
-                   read -p "跳过证书验证? [y/N]: " _sk
+                1) read -r -p "加密: " R_METHOD; read -r -p "密码: " R_PASS; hop_type=1 ;;
+                2) read -r -p "用户 (可选): " R_USER; read -r -p "密码 (可选): " R_PASS; hop_type=2 ;;
+                3) read -r -p "用户 (可选): " R_USER; read -r -p "密码 (可选): " R_PASS
+                   read -r -p "跳过证书验证? [y/N]: " _sk
                    [[ "$_sk" =~ ^[yY]$ ]] && R_TLS_INSECURE="1"
                    hop_type=3 ;;
                 *) echo -e "${RED}非法输入${PLAIN}"; continue ;;
@@ -2115,15 +2209,15 @@ add_outbound() {
         elif [[ "$node_type" == "3" ]]; then
             clear; echo -e "${YELLOW}--- 订阅导入 ---${PLAIN}"
             echo "1. 从 URL 拉取  2. 本地文件  0. 返回"
-            read -p "选择: " sub_mode; [[ "$sub_mode" == "0" ]] && continue
+            read -r -p "选择: " sub_mode; [[ "$sub_mode" == "0" ]] && continue
             local raw_content=""
             if [[ "$sub_mode" == "1" ]]; then
-                read -p "订阅 URL: " SUB_URL; [[ -z "$SUB_URL" ]] && continue
+                read -r -p "订阅 URL: " SUB_URL; [[ -z "$SUB_URL" ]] && continue
                 echo -e "${CYAN}拉取订阅...${PLAIN}"
                 raw_content=$(curl -sL --connect-timeout 10 --max-time 30 "$SUB_URL")
                 [[ -z "$raw_content" ]] && echo -e "${RED}✘ 拉取失败${PLAIN}" && pause && continue
             elif [[ "$sub_mode" == "2" ]]; then
-                read -p "本地文件路径: " SUB_FILE
+                read -r -p "本地文件路径: " SUB_FILE
                 [[ ! -f "$SUB_FILE" ]] && echo -e "${RED}✘ 文件不存在${PLAIN}" && pause && continue
                 raw_content=$(cat "$SUB_FILE")
             else continue; fi
@@ -2185,8 +2279,9 @@ manage_outbounds() {
         echo -e "当前配置文件中的出站节点："
 
         # 获取所有出站节点的 Tag 和类型
-        local tags=($(jq -r '.outbounds[].tag' "$CONFIG_FILE"))
-        local types=($(jq -r '.outbounds[].type' "$CONFIG_FILE"))
+        local tags types
+        mapfile -t tags  < <(jq -r '.outbounds[].tag'  "$CONFIG_FILE")
+        mapfile -t types < <(jq -r '.outbounds[].type' "$CONFIG_FILE")
         local count=${#tags[@]}
 
         if [[ $count -eq 0 ]]; then
@@ -2209,7 +2304,7 @@ manage_outbounds() {
 
         echo "-----------------------------------------------"
         echo "0. 返回主菜单"
-        read -p "请输入要删除的节点序号: " del_idx
+        read -r -p "请输入要删除的节点序号: " del_idx
 
         if [[ "$del_idx" == "0" ]]; then
             return
@@ -2224,7 +2319,7 @@ manage_outbounds() {
             fi
 
             echo -e "${YELLOW}确认要彻底删除出站节点 [ $target_tag ] 吗？(y/n)${PLAIN}"
-            read -p "选择: " confirm
+            read -r -p "选择: " confirm
             if [[ "${confirm,,}" == "y" ]]; then
                 make_tmp
                 
@@ -2269,6 +2364,7 @@ import http.server, ssl, sys, os
 ROOT = "/var/www/singbox-sub"
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = 10   # 单个连接最多占用 10 秒，防止挂起的连接卡死服务
     def _send(self, code, body=b"", head_only=False):
         self.send_response(code)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -2294,11 +2390,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
 port = int(sys.argv[1])
-httpd = http.server.HTTPServer(("0.0.0.0", port), Handler)
+httpd = http.server.ThreadingHTTPServer(("0.0.0.0", port), Handler)
 if len(sys.argv) >= 4:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(certfile=sys.argv[2], keyfile=sys.argv[3])
-    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    # 握手推迟到各连接的处理线程里进行，避免一个慢握手阻塞 accept()
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True, do_handshake_on_connect=False)
 httpd.serve_forever()
 PYEOF2
 }
@@ -2319,7 +2416,7 @@ manage_subscription() {
         echo "2. 查看我的订阅链接"
         echo "3. 关闭订阅服务"
         echo "0. 返回主菜单"
-        read -p "请选择: " sub_choice
+        read -r -p "请选择: " sub_choice
 
         case $sub_choice in
             1)
@@ -2333,7 +2430,7 @@ manage_subscription() {
                 LAST_PROTO=${LAST_PROTO:-2}
                 
                 echo "1. 普通 HTTP (明文，易被墙)   2. 安全 HTTPS (防嗅探，需已有证书)"
-                read -p "请选择订阅协议 [当前/默认 ${LAST_PROTO}]: " sub_proto
+                read -r -p "请选择订阅协议 [当前/默认 ${LAST_PROTO}]: " sub_proto
                 sub_proto=${sub_proto:-$LAST_PROTO}
                 echo "$sub_proto" > /etc/sing-box/.sub_proto
 
@@ -2355,7 +2452,7 @@ manage_subscription() {
                 local LAST_PORT; [[ -f "/etc/sing-box/.sub_port" ]] && LAST_PORT=$(cat /etc/sing-box/.sub_port)
 
                 if [[ "$sub_proto" == "2" ]]; then
-                    read -p "请输入已申请证书的域名 (例如 node.example.com): " sub_domain
+                    read -r -p "请输入已申请证书的域名 (例如 node.example.com): " sub_domain
                     find_certs "$sub_domain"
                     if [[ -z "$CERT_PATH" || -z "$KEY_PATH" ]]; then
                         echo -e "${RED}✘ 未找到该域名的证书，请先在主菜单选 8 进行 ACME 申请！${PLAIN}"
@@ -2363,7 +2460,7 @@ manage_subscription() {
                     fi
 
                     LAST_PORT=${LAST_PORT:-8443}
-                    read -p "请输入 HTTPS 订阅服务端口 (当前/默认 ${LAST_PORT}): " SUB_PORT
+                    read -r -p "请输入 HTTPS 订阅服务端口 (当前/默认 ${LAST_PORT}): " SUB_PORT
                     SUB_PORT=${SUB_PORT:-$LAST_PORT}
                     echo "$SUB_PORT" > /etc/sing-box/.sub_port
 
@@ -2372,7 +2469,7 @@ manage_subscription() {
                     SUB_URL="https://$sub_domain:$SUB_PORT/$SUB_PATH"
                 else
                     LAST_PORT=${LAST_PORT:-8080}
-                    read -p "请输入 HTTP 订阅服务端口 (当前/默认 ${LAST_PORT}): " SUB_PORT
+                    read -r -p "请输入 HTTP 订阅服务端口 (当前/默认 ${LAST_PORT}): " SUB_PORT
                     SUB_PORT=${SUB_PORT:-$LAST_PORT}
                     echo "$SUB_PORT" > /etc/sing-box/.sub_port
 
@@ -2381,6 +2478,8 @@ manage_subscription() {
                     SUB_URL="http://$(get_ip):$SUB_PORT/$SUB_PATH"
                 fi
 
+                # 更新时订阅服务自己占着旧端口，先停掉再检测，否则必然报"端口已被占用"
+                systemctl stop singbox-sub >/dev/null 2>&1
                 if ! check_port "$SUB_PORT"; then pause; continue; fi
 
                 echo -e "${CYAN}生成/刷新订阅文件...${PLAIN}"
@@ -2398,6 +2497,8 @@ WorkingDirectory=/var/www/singbox-sub
 ExecStart=$EXEC_CMD
 Restart=always
 User=root
+NoNewPrivileges=yes
+ProtectHome=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -2417,7 +2518,7 @@ EOF
             2)
                 if systemctl is-active --quiet singbox-sub 2>/dev/null && [[ -f "/var/www/singbox-sub/.url_cache" ]]; then
                     echo -e "\n你的专属订阅链接为:\n${BLUE}$(cat /var/www/singbox-sub/.url_cache)${PLAIN}"
-                    echo -e "${YELLOW}提示: 路径具有唯一性，每次开启都会随机变化以保证安全。${PLAIN}"
+                    echo -e "${YELLOW}提示: 路径具有唯一性，首次开启时随机生成，之后沿用同一路径，关闭服务后重开才会变化。${PLAIN}"
                 else
                     echo -e "\n${RED}✘ 订阅服务未开启，或链接缓存丢失！${PLAIN}"
                 fi
@@ -2601,7 +2702,7 @@ while true; do
     echo -e "-----------------------------------------------"
     echo -e " ${GREEN}88${PLAIN} 启动  ${GREEN}99${PLAIN} 停止  ${GREEN}66${PLAIN} 重启  ${RED}77${PLAIN} 卸载  ${RED}0${PLAIN} 退出"
     echo -e "==============================================="
-    read -p " 请输入选项: " choice
+    read -r -p " 请输入选项: " choice
 
     case "$choice" in
         1)  install_base ;;
@@ -2622,7 +2723,7 @@ while true; do
         99) echo -e "${YELLOW}停止...${PLAIN}"; systemctl stop  sing-box; sleep 1 ;;
         66) echo -e "${YELLOW}重启...${PLAIN}"; systemctl restart sing-box; sleep 1 ;;
         77)
-            read -p "确定卸载？(y/n): " confirm
+            read -r -p "确定卸载？(y/n): " confirm
             if [[ "$confirm" =~ ^[yY]$ ]]; then
                 systemctl stop sing-box 2>/dev/null
                 systemctl disable sing-box 2>/dev/null
