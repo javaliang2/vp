@@ -83,7 +83,7 @@ show_system_info() {
     # 网络配置
     printf "${BLUE}========== 网络信息 ==========${NC}\n"
     echo "=== 网卡地址 ==="
-    ip -br addr | grep -v "lo"
+    ip -br addr | awk '$1!="lo"' 
     echo ""
     echo "=== 默认网关 ==="
     ip route | grep default
@@ -94,12 +94,15 @@ show_system_info() {
 
     # 公网 IPv4 (可能耗时，主源失败/超时时换备用源重试一次)
     printf "${YELLOW}--- 公网 IP ---${NC}\n"
-    pub_ip=$(curl -s4 --max-time 2 ifconfig.me 2>/dev/null)
-    [ -z "$pub_ip" ] && pub_ip=$(curl -s4 --max-time 2 ip.sb 2>/dev/null)
+    pub_ip=$(curl -s4 --max-time 3 https://ifconfig.me 2>/dev/null)
+    [ -z "$pub_ip" ] && pub_ip=$(curl -s4 --max-time 3 https://ip.sb 2>/dev/null)
     printf "IPv4         : %s\n" "${pub_ip:-无法获取}"
     # IPv6
-    pub_ip6=$(curl -s6 --max-time 2 ifconfig.me 2>/dev/null)
-    [ -z "$pub_ip6" ] && pub_ip6=$(curl -s6 --max-time 2 ip.sb 2>/dev/null)
+    pub_ip6=""
+    if ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
+        pub_ip6=$(curl -s6 --max-time 3 https://ifconfig.me 2>/dev/null)
+        [ -z "$pub_ip6" ] && pub_ip6=$(curl -s6 --max-time 3 https://ip.sb 2>/dev/null)
+    fi
     printf "IPv6         : %s\n" "${pub_ip6:-无或超时}"
     echo ""
 
@@ -113,14 +116,15 @@ show_system_info() {
     fi
 
     echo ""
-    read -p "按回车键继续..." dummy
+    read -rp "按回车键继续..." dummy
 }
 
 install_bbr() {
     clear
     printf "${BLUE}===== BBR 加速状态与设置 =====${NC}\n"
-    local kernel_full=$(uname -r)
-    local kernel_ver=$(echo "$kernel_full" | cut -d. -f1-2)
+    local kernel_full kernel_ver
+    kernel_full=$(uname -r)
+    kernel_ver=$(echo "$kernel_full" | cut -d. -f1-2)
     printf "当前内核版本: %s\n" "$kernel_full"
 
     local current_cc
@@ -130,13 +134,13 @@ install_bbr() {
 
     if [ "$current_cc" = "bbr" ]; then
         printf "${GREEN}BBR 已启用！${NC}\n"
-        read -p "按回车键返回..." dummy
+        read -rp "按回车键返回..." dummy
         return
     fi
 
     if [ "$(printf '%s\n' "$kernel_ver" "4.9" | sort -V | head -1)" != "4.9" ]; then
         printf "${RED}内核版本过低（当前 %s，需要 >= 4.9），不支持 BBR。${NC}\n" "$kernel_ver"
-        read -p "按回车键返回..." dummy
+        read -rp "按回车键返回..." dummy
         return
     fi
 
@@ -175,9 +179,10 @@ EOF
         printf "新队列算法: %s\n" "$(sysctl -n net.core.default_qdisc 2>/dev/null)"
         printf "配置已持久化到: %s\n" "$bbr_conf"
     else
-        printf "${RED}BBR 启用失败（当前算法: %s），请检查内核是否包含 tcp_bbr 模块。${NC}\n" "${new_cc:-未知}"
+        rm -f "$bbr_conf" /etc/modules-load.d/bbr.conf
+        printf "${RED}BBR 启用失败（当前算法: %s），已回滚配置。请检查内核是否包含 tcp_bbr 模块（LXC/OpenVZ 容器通常不支持）。${NC}\n" "${new_cc:-未知}"
     fi
-    read -p "按回车键继续..." dummy
+    read -rp "按回车键继续..." dummy
 }
 
 config_swap() {
@@ -185,32 +190,54 @@ config_swap() {
     printf "${BLUE}当前 Swap 状态：${NC}\n"
     swapon --show
     echo ""
-    read -p "输入要创建的 Swap 大小 (MB) [例如 1024]，输入 0 取消: " swap_size
-    [[ -z "$swap_size" || "$swap_size" -eq 0 ]] && return
-    if [[ $swap_size =~ ^[0-9]+$ ]]; then
-        # 如果已有 /swapfile，先关闭并删除
-        if swapon --show | grep -q "/swapfile"; then
-            swapoff /swapfile
-            rm -f /swapfile
-        fi
-        # 创建 swap 文件（修复路径错误）
-        printf "${YELLOW}正在创建 swap 文件...${NC}\n"
-        if dd if=/dev/zero of=/swapfile bs=1M count="$swap_size" status=progress 2>/dev/null; then
-            chmod 600 /swapfile
-            mkswap /swapfile
-            swapon /swapfile
-            # 确保 /etc/fstab 中有记录
-            if ! grep -q "/swapfile" /etc/fstab; then
-                echo "/swapfile none swap sw 0 0" >> /etc/fstab
-            fi
-            printf "${GREEN}✔ Swap 创建成功，大小 ${swap_size}MB${NC}\n"
-        else
-            printf "${RED}✘ dd 创建文件失败，请检查磁盘空间。${NC}\n"
-        fi
-    else
+    local swap_size
+    read -rp "输入要创建的 Swap 大小 (MB) [例如 1024]，输入 0 取消: " swap_size
+    [ -z "$swap_size" ] && return
+    if ! [[ $swap_size =~ ^[0-9]+$ ]]; then
         printf "${RED}输入的不是有效数字${NC}\n"
+        read -rp "按回车键继续..." dummy
+        return
     fi
-    read -p "按回车键继续..." dummy
+    swap_size=$((10#$swap_size))
+    [ "$swap_size" -eq 0 ] && return
+
+    # 检查磁盘剩余空间（已有的 /swapfile 在替换时会释放，计入可用空间）
+    local avail_mb existing_mb=0
+    avail_mb=$(df -Pm / | awk 'NR==2{print $4}')
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "/swapfile"; then
+        existing_mb=$(( $(stat -c %s /swapfile 2>/dev/null || echo 0) / 1024 / 1024 ))
+    fi
+    if [ "$swap_size" -gt $(( avail_mb + existing_mb )) ]; then
+        printf "${RED}✘ 磁盘空间不足：需要 %sMB，可用约 %sMB。${NC}\n" "$swap_size" "$(( avail_mb + existing_mb ))"
+        read -rp "按回车键继续..." dummy
+        return
+    fi
+
+    # 如果已有 /swapfile，先关闭；关闭失败（例如内存不足以容纳换出的数据）则中止，不删除原文件
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "/swapfile"; then
+        if ! swapoff /swapfile; then
+            printf "${RED}✘ 关闭现有 swap 失败（可能内存不足），已中止，原 swap 保持不变。${NC}\n"
+            read -rp "按回车键继续..." dummy
+            return
+        fi
+    fi
+    rm -f /swapfile
+
+    printf "${YELLOW}正在创建 swap 文件...${NC}\n"
+    if dd if=/dev/zero of=/swapfile bs=1M count="$swap_size" status=progress 2>/dev/null \
+        && chmod 600 /swapfile \
+        && mkswap /swapfile >/dev/null \
+        && swapon /swapfile; then
+        # 确保 /etc/fstab 中有记录
+        if ! grep -qE '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab; then
+            echo "/swapfile none swap sw 0 0" >> /etc/fstab
+        fi
+        printf "${GREEN}✔ Swap 创建成功，大小 ${swap_size}MB${NC}\n"
+    else
+        rm -f /swapfile
+        printf "${RED}✘ Swap 创建失败，请检查磁盘空间或文件系统是否支持（如 btrfs/zfs）。${NC}\n"
+    fi
+    read -rp "按回车键继续..." dummy
 }
 
 check_security_updates() {
@@ -226,7 +253,7 @@ check_security_updates() {
         os_family="yum"
     else
         printf "${RED}未识别的包管理器，无法检查更新。${NC}\n"
-        read -p "按回车键返回..." dummy
+        read -rp "按回车键返回..." dummy
         return
     fi
 
@@ -237,32 +264,34 @@ check_security_updates() {
             apt_err=$(apt-get update -qq 2>&1)
             if [ $? -ne 0 ]; then
                 printf "${RED}软件源刷新失败：${NC}\n%s\n" "$apt_err"
-                read -p "按回车键返回..." dummy
+                read -rp "按回车键返回..." dummy
                 return
             fi
 
-            local upgrade_list upgradable_all upgradable_sec
+            local upgrade_list upgradable_all upgradable_sec sec_list
             upgrade_list=$(apt list --upgradable 2>/dev/null | grep '^[^ ]*/')
-            upgradable_all=$(echo "$upgrade_list" | grep -c '^[^ ]*/' || true)
-            upgradable_sec=$(echo "$upgrade_list" | grep -c -- '-security' || true)
+            upgradable_all=$(echo "$upgrade_list" | grep -c . || true)
+            # 仅匹配仓库名（第二段）中的 -security，避免包名含 -security 时误判
+            sec_list=$(echo "$upgrade_list" | awk -F'[/ ]' '$2 ~ /-security/ {print $1}')
+            upgradable_sec=$(echo "$sec_list" | grep -c . || true)
 
             printf "可升级软件包总数 : %s\n" "$upgradable_all"
             printf "${YELLOW}其中安全更新     : %s${NC}\n" "$upgradable_sec"
 
             if [ "$upgradable_sec" -eq 0 ]; then
                 printf "${GREEN}✔ 没有待安装的安全更新。${NC}\n"
-                read -p "按回车键返回..." dummy
+                read -rp "按回车键返回..." dummy
                 return
             fi
 
             echo ""
             printf "${YELLOW}安全更新列表：${NC}\n"
-            echo "$upgrade_list" | grep -- '-security' | awk -F/ '{print "  - "$1}'
+            echo "$sec_list" | sed 's/^/  - /'
             echo ""
 
             if confirm_action "是否立即安装安全更新？"; then
                 local sec_pkgs
-                sec_pkgs=$(echo "$upgrade_list" | grep -- '-security' | awk -F/ '{print $1}')
+                sec_pkgs="$sec_list"
                 if [ -n "$sec_pkgs" ]; then
                     # shellcheck disable=SC2086
                     if DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y $sec_pkgs; then
@@ -284,13 +313,13 @@ check_security_updates() {
 
             printf "${YELLOW}正在检查更新...${NC}\n"
             local sec_output sec_count
-            sec_output=$($pm check-update --security 2>/dev/null | grep -E '^[A-Za-z0-9]')
+            sec_output=$($pm -q check-update --security 2>/dev/null | awk 'NF==3 && $1 ~ /\.[A-Za-z0-9_]+$/')
             sec_count=$(echo "$sec_output" | grep -c . || true)
             [ -z "$sec_output" ] && sec_count=0
 
             if [ "$sec_count" -eq 0 ]; then
                 printf "${GREEN}✔ 没有待安装的安全更新（或当前包管理器不支持安全更新过滤）。${NC}\n"
-                read -p "按回车键返回..." dummy
+                read -rp "按回车键返回..." dummy
                 return
             fi
 
@@ -308,7 +337,7 @@ check_security_updates() {
             ;;
     esac
 
-    read -p "按回车键继续..." dummy
+    read -rp "按回车键继续..." dummy
 }
 
 system_opt_menu() {
@@ -320,14 +349,14 @@ system_opt_menu() {
         echo "3. 虚拟内存配置 (Swap)"
         echo "4. 检查/安装安全更新"
         echo "0. 返回上级菜单"
-        read -p "请选择: " opt_choice
+        read -rp "请选择: " opt_choice
         case $opt_choice in
             1) show_system_info ;;
             2) install_bbr ;;
             3) config_swap ;;
             4) check_security_updates ;;
             0) break ;;
-            *) printf "${RED}无效选项${NC}\n" ;;
+            *) printf "${RED}无效选项${NC}\n"; sleep 1 ;;
         esac
     done
 }
